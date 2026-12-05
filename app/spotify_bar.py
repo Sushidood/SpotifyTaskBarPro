@@ -2581,12 +2581,30 @@ class SpotifyBarWindow(QWidget):
 
     def _prompt_client_id(self):
         current = self.cfg.get("spotify_client_id", "") or ""
-        text, ok = QInputDialog.getText(
-            None, "Spotify Client ID",
+        # The bar and lyrics panel are forced topmost every second, so a plain pop-up opened
+        # behind them and its modal loop made the bar look frozen. Keep this one on top, on the
+        # bar's monitor, and pause the topmost enforcement while it is open.
+        dlg = QInputDialog(None)
+        dlg.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+        dlg.setWindowTitle("Spotify Client ID")
+        dlg.setLabelText(
             "Paste the Client ID of your Spotify developer app\n"
-            "(redirect URI: http://127.0.0.1:8888/callback):",
-            QLineEdit.EchoMode.Normal, current
+            "(redirect URI: http://127.0.0.1:8888/callback):"
         )
+        dlg.setTextValue(current)
+        dlg.resize(420, dlg.sizeHint().height())
+        screen = self._get_active_screen()
+        dlg.move(screen.x() + (screen.width() - 420) // 2, screen.y() + screen.height() // 3)
+        self._topmost_timer.stop()
+        try:
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            ok = dlg.exec() == 1
+            text = dlg.textValue()
+        finally:
+            self._topmost_timer.start()
+            dlg.deleteLater()
         if ok and text.strip():
             self.cfg["spotify_client_id"] = text.strip()
             save_config(self.cfg)
