@@ -32,7 +32,8 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import (
     Qt, QThread, pyqtSignal, QPoint, QPointF, QRect, QRectF,
-    QPropertyAnimation, QVariantAnimation, QEasingCurve, QTimer, QSize, QSharedMemory
+    QPropertyAnimation, QVariantAnimation, QEasingCurve, QTimer, QSize, QSharedMemory,
+    QObject, QEvent
 )
 from PyQt6.QtGui import (
     QPainter, QColor, QPen, QBrush, QPixmap, QPainterPath,
@@ -115,6 +116,28 @@ def phys_work_area(x, y):
     user32.GetMonitorInfoW(mon, ctypes.byref(mi))
     w = mi.rcWork
     return w.left, w.top, w.right, w.bottom
+
+
+def make_topmost(hwnd):
+    HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE = -1, 0x0002, 0x0001, 0x0010
+    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+
+
+def visible_tooltips():
+    return [w for w in QApplication.topLevelWidgets()
+            if w.isVisible() and w.metaObject().className() == "QTipLabel"]
+
+
+class TooltipOnTopFilter(QObject):
+    """Button tooltips are ordinary pop-ups, but the bar is forced topmost every second, so they
+    could appear behind it. Make every tooltip topmost as it is shown."""
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Show and obj.isWidgetType() and obj.metaObject().className() == "QTipLabel":
+            try:
+                make_topmost(int(obj.winId()))
+            except Exception:
+                pass
+        return False
 
 
 def phys_move(hwnd, x, y):
@@ -1553,7 +1576,7 @@ class SpotifyBarWindow(QWidget):
         self.is_compact = False
         self.compact_controls_visible = True
         self.width_normal = 460
-        self.width_compact_controls = 168
+        self.width_compact_controls = 193  # +25 for the add-to-playlist button
         # Arrow (16) + spacing (6) + album art (44) + margins (14). At 58 px the arrow sat on the
         # pill's rounded edge and the art was cut off.
         self.width_compact_solo = 80
@@ -1723,6 +1746,11 @@ class SpotifyBarWindow(QWidget):
         compact_layout.addWidget(self.btn_c_prev)
         compact_layout.addWidget(self.btn_c_play)
         compact_layout.addWidget(self.btn_c_next)
+
+        self.btn_c_playlist = HoverIconButton(icon_type="add_playlist", size=22, parent=self)
+        self.btn_c_playlist.setToolTip("Add Current Song to a Playlist")
+        self.btn_c_playlist.clicked.connect(self._trigger_playlist_add)
+        compact_layout.addWidget(self.btn_c_playlist)
         main_layout.addWidget(self.compact_container)
         self.compact_container.hide()
 
@@ -2104,6 +2132,7 @@ class SpotifyBarWindow(QWidget):
             self.btn_c_prev.hide()
             self.btn_c_play.hide()
             self.btn_c_next.hide()
+            self.btn_c_playlist.hide()
             self.btn_c_toggle.icon_type = "chevron_right"
             self.btn_c_toggle.update()
             self.compact_sub_anim.setStartValue(0.0)
@@ -2137,12 +2166,14 @@ class SpotifyBarWindow(QWidget):
             self.btn_c_prev.show()
             self.btn_c_play.show()
             self.btn_c_next.show()
+            self.btn_c_playlist.show()
         else:
             self.setFixedWidth(self.width_compact_solo)
             self.width_compact = self.width_compact_solo
             self.btn_c_prev.hide()
             self.btn_c_play.hide()
             self.btn_c_next.hide()
+            self.btn_c_playlist.hide()
         self._save_position()
         self.update()
         QTimer.singleShot(100, self._optimize_memory)
@@ -2214,11 +2245,13 @@ class SpotifyBarWindow(QWidget):
                 self.btn_c_prev.show()
                 self.btn_c_play.show()
                 self.btn_c_next.show()
+                self.btn_c_playlist.show()
                 self.btn_c_toggle.icon_type = "chevron_left"
             else:
                 self.btn_c_prev.hide()
                 self.btn_c_play.hide()
                 self.btn_c_next.hide()
+                self.btn_c_playlist.hide()
                 self.btn_c_toggle.icon_type = "chevron_right"
             self.btn_c_toggle.update()
         self._save_position()
@@ -2584,13 +2617,19 @@ class SpotifyBarWindow(QWidget):
         self.title_label.set_text(title_text)
         self.artist_label.set_text(artist_text)
         self._vol_toast_timer.start(duration_ms)
+        if self.is_compact:
+            # Title/artist are hidden in compact mode: show the message next to the playlist button
+            anchor = self.btn_c_playlist if self.btn_c_playlist.isVisible() else self.cover_art
+            QToolTip.showText(anchor.mapToGlobal(QPoint(0, -36)), title_text + "\n" + artist_text,
+                              anchor, QRect(), min(duration_ms, 6000))
 
     def _playlist_busy(self):
         return self.playlist_worker is not None and self.playlist_worker.isRunning()
 
     def _run_playlist_helper(self, command, args=None, timeout=25):
-        self.btn_playlist.is_active = True
-        self.btn_playlist.update()
+        for b in (self.btn_playlist, self.btn_c_playlist):
+            b.is_active = True
+            b.update()
         self.playlist_worker = PlaylistWorker(command, args, timeout)
         self.playlist_worker.result_ready.connect(self._on_playlist_helper_result)
         self.playlist_worker.start()
@@ -2648,8 +2687,9 @@ class SpotifyBarWindow(QWidget):
         self._run_playlist_helper("login", timeout=200)
 
     def _on_playlist_helper_result(self, command, result):
-        self.btn_playlist.is_active = False
-        self.btn_playlist.update()
+        for b in (self.btn_playlist, self.btn_c_playlist):
+            b.is_active = False
+            b.update()
 
         if result.get("need_client_id"):
             self._show_status_toast("Spotify Client ID needed", "Tray menu > Set Spotify Client ID", 5000)
@@ -2702,7 +2742,8 @@ class SpotifyBarWindow(QWidget):
 
         # Open above the bar if there is room, otherwise below
         hint = menu.sizeHint()
-        btn_global = self.btn_playlist.mapToGlobal(QPoint(0, 0))
+        anchor = self.btn_c_playlist if self.is_compact else self.btn_playlist
+        btn_global = anchor.mapToGlobal(QPoint(0, 0))
         screen = self._get_active_screen()
         x = max(screen.x() + 8, min(btn_global.x() - hint.width() // 2, screen.x() + screen.width() - hint.width() - 8))
         if self.y() - hint.height() - 8 >= screen.y():
@@ -2875,6 +2916,9 @@ class SpotifyBarWindow(QWidget):
                     m_hwnd = int(self.menu_overlay.winId())
                     if m_hwnd:
                         user32.SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                # Re-raising the bar puts it above an open tooltip, so lift the tooltip back on top
+                for tip in visible_tooltips():
+                    make_topmost(int(tip.winId()))
             except Exception:
                 pass
 
@@ -3063,6 +3107,8 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("SpotifyMiniBar")
     app.setQuitOnLastWindowClosed(False)
+    tooltip_filter = TooltipOnTopFilter(app)
+    app.installEventFilter(tooltip_filter)
 
     window = SpotifyBarWindow()
     window.show()
