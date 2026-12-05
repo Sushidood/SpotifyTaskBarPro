@@ -1611,6 +1611,7 @@ class SpotifyBarWindow(QWidget):
         self._setup_tray()
         self._apply_initial_position()
         self._apply_opacity(immediate=True)
+        QTimer.singleShot(0, self._restore_physical_position)
 
         # Hook screen resolution change events safely
         app = QApplication.instance()
@@ -1953,9 +1954,35 @@ class SpotifyBarWindow(QWidget):
             self.menu_overlay.move(pos_x, pos_y)
         self.update()
 
+    def _restore_physical_position(self):
+        """After the window exists, put it back at its saved physical spot if that is on a monitor."""
+        MONITOR_DEFAULTTONULL = 0
+        try:
+            hwnd = int(self.winId())
+            px, py = self.cfg.get("phys_x"), self.cfg.get("phys_y")
+            if px is not None and py is not None and                     user32.MonitorFromPoint(wintypes.POINT(int(px) + 20, int(py) + 20), MONITOR_DEFAULTTONULL):
+                phys_move(hwnd, px, py)
+            # Safety net: if the bar ended up off every monitor, park it bottom-right of the nearest one
+            left, top, right, bottom = phys_window_rect(hwnd)
+            cx, cy = (left + right) // 2, (top + bottom) // 2
+            if not user32.MonitorFromPoint(wintypes.POINT(cx, cy), MONITOR_DEFAULTTONULL):
+                wl, wt, wr, wb = phys_work_area(cx, cy)
+                pad = int(28 * (self.devicePixelRatioF() or 1.0))
+                phys_move(hwnd, wr - (right - left) - pad, wb - (bottom - top) - pad)
+                QTimer.singleShot(200, self._save_position)
+        except Exception:
+            pass
+
     def _save_position(self):
         self.cfg["x"] = self.x()
         self.cfg["y"] = self.y()
+        try:
+            # Physical position too: restoring logical coordinates on a second monitor with
+            # different scaling can place the bar off-screen at startup.
+            left, top, _, _ = phys_window_rect(int(self.winId()))
+            self.cfg["phys_x"], self.cfg["phys_y"] = left, top
+        except Exception:
+            pass
         self.cfg["is_transparent"] = self.is_transparent
         save_config(self.cfg)
 
