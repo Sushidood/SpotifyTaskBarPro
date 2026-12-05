@@ -195,7 +195,7 @@ class PlaylistWorker(QThread):
             env = os.environ.copy()
             env['PYTHONIOENCODING'] = 'utf-8'
             proc = subprocess.run(
-                [sys.executable, helper_path, self.command] + self.args,
+                [sys.executable, "-S", helper_path, self.command] + self.args,
                 capture_output=True,
                 startupinfo=startupinfo,
                 env=env,
@@ -242,11 +242,13 @@ class MobileModeWorker(QThread):
             env['PYTHONIOENCODING'] = 'utf-8'
             with self._lock:
                 self.proc = subprocess.Popen(
-                    [sys.executable, helper_path, "watch"],
+                    # -S: stdlib only, skip site-packages scan; below-normal priority so it never competes with games
+                    [sys.executable, "-S", helper_path, "watch"],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     startupinfo=startupinfo,
+                    creationflags=getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0),
                     env=env
                 )
             for raw in self.proc.stdout:
@@ -457,6 +459,8 @@ class SpotifyWorker(QThread):
         self.cmd_queue = queue.Queue()
         self.last_track_key = None
         self.cached_thumbnail_bytes = None
+        self._last_playing = False
+        self.remote_playing = False  # Set by the bar while phone mode shows a playing phone
 
     def send_command(self, cmd, arg=None):
         self.cmd_queue.put((cmd, arg))
@@ -489,6 +493,7 @@ class SpotifyWorker(QThread):
                         break
 
                 if not spotify_session:
+                    self._last_playing = False
                     self.last_track_key = None
                     self.cached_thumbnail_bytes = None
                     self.state_updated.emit({
@@ -508,6 +513,7 @@ class SpotifyWorker(QThread):
                     # Session found, read info
                     pinfo = spotify_session.get_playback_info()
                     is_playing = (pinfo.playback_status == GlobalSystemMediaTransportControlsSessionPlaybackStatus.PLAYING)
+                    self._last_playing = is_playing
                     controls = pinfo.controls
 
                     # Timeline info
@@ -559,7 +565,13 @@ class SpotifyWorker(QThread):
             except Exception:
                 manager = None  # Reconnect on next loop if error occurred
 
-            await asyncio.sleep(0.35)
+            # 0.35 s while playing (smooth progress bar); 1 s when paused or Spotify is closed.
+            # Sleep in short steps so button presses are still handled within ~0.1 s.
+            delay = 0.35 if (self._last_playing or self.remote_playing) else 1.0
+            waited = 0.0
+            while waited < delay and self._running and self.cmd_queue.empty():
+                await asyncio.sleep(0.1)
+                waited += 0.1
 
     async def _execute_command(self, manager, cmd, arg):
         if not manager:
@@ -1437,9 +1449,10 @@ class SpotifyBarWindow(QWidget):
         self.mobile_worker = None
         self._remote_state = None
         self._remote_received_at = 0.0
-        self._remote_art_b64 = None
         self._remote_art_bytes = None
         self._remote_controls = False
+        self._last_thumb_bytes = None
+        self._last_thumb_pm = None
 
         # Window properties
         self.setWindowFlags(
@@ -2575,7 +2588,6 @@ class SpotifyBarWindow(QWidget):
             self.mobile_worker = None
         self._remote_state = None
         self._remote_controls = False
-        self._remote_art_b64 = None
         self._remote_art_bytes = None
         QTimer.singleShot(300, self._optimize_memory)
 
@@ -2584,9 +2596,10 @@ class SpotifyBarWindow(QWidget):
         if mtype == "state":
             self._remote_state = msg if msg.get("active") else None
             self._remote_received_at = time.time()
-            b64 = msg.get("art_b64")
-            if b64 != self._remote_art_b64:
-                self._remote_art_b64 = b64
+            if not msg.get("active"):
+                self._remote_art_bytes = None
+            elif "art_b64" in msg:  # Helper only sends cover art when it changes
+                b64 = msg.get("art_b64")
                 try:
                     import base64
                     self._remote_art_bytes = base64.b64decode(b64) if b64 else None
@@ -2605,7 +2618,9 @@ class SpotifyBarWindow(QWidget):
         pc_playing = data.get("is_active") and data.get("is_playing")
         if not self.mobile_mode or not rs or pc_playing or getattr(self, 'is_playing_internal', False):
             self._remote_controls = False
+            self.spotify_worker.remote_playing = False
             return data
+        self.spotify_worker.remote_playing = bool(rs.get("is_playing"))
         pos = rs.get("position_sec", 0.0)
         if rs.get("is_playing"):
             pos += time.time() - self._remote_received_at
@@ -2682,19 +2697,22 @@ class SpotifyBarWindow(QWidget):
             self.btn_c_play.update()
 
         # Update cover art & dynamic accent color
-        loaded_pm = None
-        if thumb_bytes:
-            pm = QPixmap()
-            if pm.loadFromData(thumb_bytes):
-                loaded_pm = pm
-                self.cover_art.set_pixmap(pm)
-                self.accent_color = extract_accent_color(pm)
+        # Decode the cover and sample its accent color only when the image actually changes
+        # (this used to run on every 0.35 s update)
+        if thumb_bytes is not self._last_thumb_bytes and thumb_bytes != self._last_thumb_bytes:
+            self._last_thumb_bytes = thumb_bytes
+            self._last_thumb_pm = None
+            if thumb_bytes:
+                pm = QPixmap()
+                if pm.loadFromData(thumb_bytes):
+                    self._last_thumb_pm = pm
+            if self._last_thumb_pm is not None:
+                self.cover_art.set_pixmap(self._last_thumb_pm)
+                self.accent_color = extract_accent_color(self._last_thumb_pm)
             else:
                 self.cover_art.set_pixmap(None)
                 self.accent_color = QColor("#1DB954")
-        else:
-            self.cover_art.set_pixmap(None)
-            self.accent_color = QColor("#1DB954")
+        loaded_pm = self._last_thumb_pm
 
         # Update menu overlay track info & lyrics if track changed, and sync real-time position
         if self.menu_overlay:

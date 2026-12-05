@@ -25,9 +25,7 @@ import base64
 import hashlib
 import secrets
 import threading
-import urllib.request
 import urllib.parse
-import urllib.error
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
@@ -87,6 +85,8 @@ def save_token(tok):
 
 
 def _post_form(url, fields):
+    import urllib.request
+    import urllib.error
     body = urllib.parse.urlencode(fields).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
     try:
@@ -130,26 +130,71 @@ def get_access_token(client_id):
     return _store_token_response(data, tok["refresh_token"])["access_token"]
 
 
+_API_HOST = "api.spotify.com"
+_conn = None
+
+
+def _api_conn():
+    # One kept-alive HTTPS connection: phone mode polls reuse it instead of
+    # paying a fresh TCP + TLS handshake (the bulk of the CPU cost) every time.
+    global _conn
+    if _conn is None:
+        import http.client
+        _conn = http.client.HTTPSConnection(_API_HOST, timeout=10)
+    return _conn
+
+
+def _drop_conn():
+    global _conn
+    if _conn is not None:
+        try:
+            _conn.close()
+        except Exception:
+            pass
+    _conn = None
+
+
 def api(method, path, token, body=None, query=None):
-    url = path if path.startswith("http") else API + path
+    if path.startswith("http"):
+        parsed = urllib.parse.urlparse(path)  # "next" page links are absolute URLs
+        target = parsed.path + ("?" + parsed.query if parsed.query else "")
+    else:
+        target = "/v1" + path
     if query:
-        url += "?" + urllib.parse.urlencode(query)
+        target += ("&" if "?" in target else "?") + urllib.parse.urlencode(query)
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Authorization": f"Bearer {token}"}
     if data is not None:
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            raw = resp.read()
-            return json.loads(raw.decode("utf-8")) if raw else None
-    except urllib.error.HTTPError as e:
+    elif method in ("PUT", "POST"):
+        headers["Content-Length"] = "0"
+
+    import http.client
+    for attempt in (0, 1):
         try:
-            detail = json.loads(e.read().decode("utf-8"))
-            msg = (detail.get("error") or {}).get("message") or str(e)
+            conn = _api_conn()
+            conn.request(method, target, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = resp.status
+            break
+        except (http.client.HTTPException, OSError):
+            _drop_conn()  # Server closed the idle connection: reconnect once
+            if attempt:
+                raise
+    if status >= 400:
+        try:
+            detail = json.loads(raw.decode("utf-8"))
+            msg = (detail.get("error") or {}).get("message") or f"HTTP {status}"
         except Exception:
-            msg = str(e)
-        raise ApiError(e.code, msg)
+            msg = f"HTTP {status}"
+        raise ApiError(status, msg)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return None  # Some player endpoints answer with a non-JSON body
 
 
 # ------------------------------------------------------------------ login
@@ -305,6 +350,7 @@ def cmd_add(token, playlist_id, uri):
 
 def _fetch_art(url):
     try:
+        import urllib.request
         req = urllib.request.Request(url, headers={"User-Agent": "SpotifyMiniBar/1.0"})
         with urllib.request.urlopen(req, timeout=6) as resp:
             return base64.b64encode(resp.read()).decode("ascii")
@@ -315,6 +361,7 @@ def _fetch_art(url):
 def _player_state(token, art_cache):
     st = api("GET", "/me/player", token)  # None (204) when nothing is active anywhere
     if not st or not st.get("item"):
+        art_cache.clear()
         return {"type": "state", "active": False}
     item = st["item"]
     device = st.get("device") or {}
@@ -327,13 +374,11 @@ def _player_state(token, art_cache):
             break
     if not img and images:
         img = images[0]
-    art = None
-    if img:
-        if art_cache.get("url") != img["url"]:
-            art_cache["url"] = img["url"]
-            art_cache["b64"] = _fetch_art(img["url"])
-        art = art_cache.get("b64")
-    return {
+    url = img["url"] if img else None
+    art_changed = art_cache.get("url") != url
+    if art_changed:
+        art_cache["url"] = url
+    state = {
         "type": "state",
         "active": True,
         "is_playing": bool(st.get("is_playing")),
@@ -344,8 +389,11 @@ def _player_state(token, art_cache):
         "duration_sec": (item.get("duration_ms") or 0) / 1000.0,
         "device_name": device.get("name", ""),
         "device_type": device.get("type", ""),
-        "art_b64": art,
     }
+    if art_changed:
+        # Cover bytes cross the pipe only when the album art actually changes
+        state["art_b64"] = _fetch_art(url) if url else None
+    return state
 
 
 def _send_control(token, cmd, arg, last_playing):
@@ -359,7 +407,24 @@ def _send_control(token, cmd, arg, last_playing):
         api("PUT", "/me/player/seek", token, query={"position_ms": int(float(arg) * 1000)})
 
 
-def cmd_watch(client_id, interval=3.0):
+def _trim_memory():
+    try:
+        import ctypes
+        ctypes.windll.psapi.EmptyWorkingSet(ctypes.windll.kernel32.GetCurrentProcess())
+    except Exception:
+        pass
+
+
+def _next_delay(state, interval):
+    """Check every `interval` s, but come back ~1.5 s after the current song should end."""
+    if state.get("active") and state.get("is_playing"):
+        remaining = state.get("duration_sec", 0) - state.get("position_sec", 0)
+        if remaining > 0:
+            return max(1.0, min(interval, remaining + 1.5))
+    return interval
+
+
+def cmd_watch(client_id, interval=10.0):
     import queue as _queue
     cmds = _queue.Queue()
 
@@ -390,12 +455,13 @@ def cmd_watch(client_id, interval=3.0):
                 return
             if cmd:
                 _send_control(token, cmd, arg, last_playing)
-                next_poll = time.time() + 0.4  # Refresh soon so the bar reflects the change
+                next_poll = time.time() + 0.6  # Refresh soon so the bar reflects the change
                 continue
             state = _player_state(token, art_cache)
             last_playing = state.get("is_playing", False)
             out(state)
-            next_poll = time.time() + interval
+            next_poll = time.time() + _next_delay(state, interval)
+            _trim_memory()
         except ApiError as e:
             if e.status == 401:
                 out({"type": "error", "need_login": True, "message": "Spotify sign-in expired"})
