@@ -75,6 +75,53 @@ except Exception:
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 
 
+# ---- Physical-pixel window positioning (mixed-DPI safe) ----
+# Qt's logical coordinates have gaps and different scales when monitors use different scaling
+# (e.g. a 175% laptop next to a 100% monitor). Dragging with Qt's move() across them made the bar
+# jump ahead of the mouse, fight itself and even land off-screen. Dragging and throwing therefore
+# work in physical pixels through Win32, the same way Windows drags normal windows; Windows then
+# tells Qt about the monitor change and Qt rescales the bar by itself.
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+try:
+    user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    user32.MonitorFromPoint.restype = wintypes.HMONITOR
+    user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+except Exception:
+    pass
+
+
+def phys_cursor():
+    pt = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(pt))
+    return pt.x, pt.y
+
+
+def phys_window_rect(hwnd):
+    r = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    return r.left, r.top, r.right, r.bottom
+
+
+def phys_work_area(x, y):
+    """Work area (excluding taskbar) of the monitor nearest to physical point (x, y)."""
+    mon = user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), 2)  # MONITOR_DEFAULTTONEAREST
+    mi = _MONITORINFO()
+    mi.cbSize = ctypes.sizeof(_MONITORINFO)
+    user32.GetMonitorInfoW(mon, ctypes.byref(mi))
+    w = mi.rcWork
+    return w.left, w.top, w.right, w.bottom
+
+
+def phys_move(hwnd, x, y):
+    SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE = 0x0001, 0x0004, 0x0010
+    user32.SetWindowPos(hwnd, None, int(round(x)), int(round(y)), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+
+
 def change_volume(delta):
     """
     Adjusts Spotify volume by delta (e.g. +0.05 or -0.05) via pycaw (imported on-demand).
@@ -2163,10 +2210,13 @@ class SpotifyBarWindow(QWidget):
 
             self.inertia_timer.stop()
             self.is_dragging = True
-            self.drag_offset = event.globalPosition().toPoint() - self.pos()
+            hwnd = int(self.winId())
+            cx, cy = phys_cursor()
+            left, top, _, _ = phys_window_rect(hwnd)
+            self.drag_offset = QPoint(cx - left, cy - top)  # physical pixels
             self.mouse_history.clear()
             now = time.time()
-            self.mouse_history.append((event.globalPosition().x(), event.globalPosition().y(), now))
+            self.mouse_history.append((cx, cy, now))
             event.accept()
 
     def _on_seek_tip_anim_tick(self, val):
@@ -2213,18 +2263,19 @@ class SpotifyBarWindow(QWidget):
             self._set_seek_hover(False)
 
         if self.is_dragging and event.buttons() == Qt.MouseButton.LeftButton:
-            new_pos = event.globalPosition().toPoint() - self.drag_offset
-            self.move(new_pos)
+            cx, cy = phys_cursor()
+            phys_move(int(self.winId()), cx - self.drag_offset.x(), cy - self.drag_offset.y())
             self._sync_menu_position()
             now = time.time()
-            self.mouse_history.append((event.globalPosition().x(), event.globalPosition().y(), now))
+            self.mouse_history.append((cx, cy, now))
             event.accept()
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.is_dragging:
             self.is_dragging = False
             now = time.time()
-            self.mouse_history.append((event.globalPosition().x(), event.globalPosition().y(), now))
+            cx, cy = phys_cursor()
+            self.mouse_history.append((cx, cy, now))
             event.accept()
 
             # Multi-window velocity sampling to reliably capture both long sweeps and fast flick releases
@@ -2241,16 +2292,18 @@ class SpotifyBarWindow(QWidget):
 
             if candidates:
                 best_vx, best_vy, best_spd = max(candidates, key=lambda c: c[2])
-                if best_spd > 90.0:  # Natural fling threshold
-                    max_speed = 4500.0
+                dpr = self.devicePixelRatioF() or 1.0  # Thresholds were tuned in logical pixels
+                if best_spd > 90.0 * dpr:  # Natural fling threshold
+                    max_speed = 4500.0 * dpr
                     if best_spd > max_speed:
                         scale = max_speed / best_spd
                         best_vx *= scale
                         best_vy *= scale
                     self.inertia_vx = best_vx
                     self.inertia_vy = best_vy
-                    self.cur_phys_x = float(self.x())
-                    self.cur_phys_y = float(self.y())
+                    left, top, _, _ = phys_window_rect(int(self.winId()))
+                    self.cur_phys_x = float(left)
+                    self.cur_phys_y = float(top)
                     self.inertia_timer.start()
                     return
 
@@ -2265,12 +2318,16 @@ class SpotifyBarWindow(QWidget):
         self.inertia_vx *= 0.91
         self.inertia_vy *= 0.91
 
-        # Screen boundaries with gentle rubber bounce
-        screen = self._get_active_screen()
-        min_x = float(screen.x() + 8)
-        max_x = float(screen.x() + screen.width() - self.width() - 8)
-        min_y = float(screen.y() + 8)
-        max_y = float(screen.y() + screen.height() - self.height() - 8)
+        # Screen boundaries (physical pixels, monitor under the bar) with gentle rubber bounce
+        hwnd = int(self.winId())
+        left, top, right, bottom = phys_window_rect(hwnd)
+        win_w, win_h = right - left, bottom - top
+        wl, wt, wr, wb = phys_work_area(self.cur_phys_x + win_w / 2, self.cur_phys_y + win_h / 2)
+        pad = 8 * (self.devicePixelRatioF() or 1.0)
+        min_x = float(wl + pad)
+        max_x = float(wr - win_w - pad)
+        min_y = float(wt + pad)
+        max_y = float(wb - win_h - pad)
 
         if self.cur_phys_x < min_x:
             self.cur_phys_x = min_x
@@ -2286,11 +2343,11 @@ class SpotifyBarWindow(QWidget):
             self.cur_phys_y = max_y
             self.inertia_vy = -self.inertia_vy * 0.35
 
-        self.move(int(round(self.cur_phys_x)), int(round(self.cur_phys_y)))
+        phys_move(hwnd, self.cur_phys_x, self.cur_phys_y)
         self._sync_menu_position()
 
         # Stop when velocity drops below perceptible threshold
-        if math.hypot(self.inertia_vx, self.inertia_vy) < 18.0:
+        if math.hypot(self.inertia_vx, self.inertia_vy) < 18.0 * (self.devicePixelRatioF() or 1.0):
             self.inertia_timer.stop()
             self._save_position()
 
