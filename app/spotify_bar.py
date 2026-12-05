@@ -945,6 +945,14 @@ class CoverArtWidget(QWidget):
         self.art_size = size
         self.setFixedSize(size, size)
         self.pixmap = None
+        self.smart_badge = False  # Smart Shuffle recommendation indicator
+
+    def set_smart_badge(self, on):
+        on = bool(on)
+        if on != self.smart_badge:
+            self.smart_badge = on
+            self.setToolTip("Smart Shuffle pick (not in this playlist)" if on else "")
+            self.update()
 
     def set_pixmap(self, pm):
         self.pixmap = pm
@@ -993,6 +1001,22 @@ class CoverArtWidget(QWidget):
         painter.setPen(QPen(QColor(255, 255, 255, 25), 1.0))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), radius, radius)
+
+        if self.smart_badge:
+            # Small green sparkle badge (like Spotify's Smart Shuffle marker), bottom-right of the art
+            d = max(14.0, self.width() * 0.34)
+            bx, by = self.width() - d, self.height() - d
+            painter.setPen(QPen(QColor(18, 18, 22), 1.5))
+            painter.setBrush(QBrush(QColor("#1DB954")))
+            painter.drawEllipse(QRectF(bx, by, d, d))
+            cx, cy, r, k = bx + d / 2, by + d / 2, d * 0.30, d * 0.08
+            star = QPolygonF([
+                QPointF(cx, cy - r), QPointF(cx + k, cy - k), QPointF(cx + r, cy), QPointF(cx + k, cy + k),
+                QPointF(cx, cy + r), QPointF(cx - k, cy + k), QPointF(cx - r, cy), QPointF(cx - k, cy - k),
+            ])
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor("#121212")))
+            painter.drawPolygon(star)
         painter.end()
 
 
@@ -1509,6 +1533,9 @@ class SpotifyBarWindow(QWidget):
         self._remote_controls = False
         self._last_thumb_bytes = None
         self._last_thumb_pm = None
+        self._source_key = None      # Track the Smart Shuffle check was done for
+        self._source_worker = None
+        self._source_timer = None
 
         # Window properties
         self.setWindowFlags(
@@ -2779,7 +2806,52 @@ class SpotifyBarWindow(QWidget):
             "position_sec": min(pos, dur) if dur > 0 else pos,
             "duration_sec": dur,
             "thumbnail_bytes": self._remote_art_bytes,
+            "source": rs.get("source"),
         }
+
+    # ---------------------------------------------------------- Smart Shuffle indicator
+
+    def _update_track_source(self, data):
+        """Shows the sparkle badge when the song is a Smart Shuffle pick rather than from the playlist."""
+        if self._remote_controls:
+            # Phone mode: the watch helper already worked it out
+            self._source_key = None
+            self.cover_art.set_smart_badge(data.get("source") == "smart")
+            return
+        key = f"{data.get('title', '')}||{data.get('artist', '')}" if data.get("is_active") else None
+        if key == self._source_key:
+            return
+        self._source_key = key
+        self.cover_art.set_smart_badge(False)
+        if not key or not self._signed_in():
+            return
+        # Ask Spotify shortly after the song changes (its player info lags a little behind Windows)
+        if self._source_timer is None:
+            self._source_timer = QTimer(self)
+            self._source_timer.setSingleShot(True)
+            self._source_timer.timeout.connect(self._check_track_source)
+        self._source_timer.start(1500)
+
+    def _signed_in(self):
+        token_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spotify_token.json")
+        return bool((self.cfg.get("spotify_client_id") or "").strip()) and os.path.exists(token_file)
+
+    def _check_track_source(self):
+        if self._source_worker is not None and self._source_worker.isRunning():
+            self._source_timer.start(1000)
+            return
+        self._source_worker = PlaylistWorker("source", timeout=20)
+        self._source_worker.result_ready.connect(self._on_track_source)
+        self._source_worker.start()
+
+    def _on_track_source(self, _command, result):
+        if not result.get("success"):
+            return  # Signed out / offline: just no badge, never prompt from a background check
+        current_title = (self._source_key or "").split("||")[0]
+        a, b = (result.get("title") or "").casefold(), current_title.casefold()
+        if a and b and not (a.startswith(b) or b.startswith(a)):
+            return  # Answer is about a different song than the one showing now
+        self.cover_art.set_smart_badge(result.get("source") == "smart")
 
     def _media_command(self, cmd, arg=None):
         """Routes media buttons to the phone (Web API) or to this PC (Windows media controls)."""
@@ -2854,6 +2926,8 @@ class SpotifyBarWindow(QWidget):
                 self.cover_art.set_pixmap(None)
                 self.accent_color = QColor("#1DB954")
         loaded_pm = self._last_thumb_pm
+
+        self._update_track_source(data)
 
         # Update menu overlay track info & lyrics if track changed, and sync real-time position
         if self.menu_overlay:

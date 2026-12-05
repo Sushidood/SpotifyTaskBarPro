@@ -8,6 +8,7 @@ Commands (each prints exactly one JSON line to stdout, then exits):
   login                         One-time browser sign-in (OAuth PKCE, no client secret)
   list  <title> <artist>        Current track + playlists the user can add to
   add   <playlist_id> <uri>     Adds the track URI to the playlist
+  source                        Is the current song a Smart Shuffle pick or from the playlist?
   watch                         Phone mode: long-running while the toggle is on. Prints
                                 playback state of the account (any device) every few
                                 seconds and reads control commands from stdin
@@ -30,6 +31,7 @@ import urllib.parse
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
 TOKEN_FILE = os.path.join(APP_DIR, "spotify_token.json")
+PLAYLIST_CACHE_FILE = os.path.join(APP_DIR, "playlist_cache.json")
 
 REDIRECT_HOST = "127.0.0.1"
 REDIRECT_PORT = 8888
@@ -365,12 +367,86 @@ def _fetch_art(url):
         return None
 
 
+# ------------------------------------------------------------------ smart shuffle source
+
+def _load_playlist_cache():
+    try:
+        with open(PLAYLIST_CACHE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _playlist_uris(token, playlist_id):
+    """Track URIs of a playlist, cached on disk per playlist version (snapshot_id), so a playlist
+    is only re-read after it has been edited. Returns None if Spotify won't share its contents."""
+    pid = urllib.parse.quote(playlist_id, safe="")
+    try:
+        meta = api("GET", f"/playlists/{pid}", token, query={"fields": "snapshot_id"}) or {}
+    except ApiError:
+        return None
+    snap = meta.get("snapshot_id")
+    cache = _load_playlist_cache()
+    entry = cache.get(playlist_id)
+    if entry and snap and entry.get("snapshot") == snap:
+        return set(entry.get("uris") or [])
+    uris = []
+    url, query = f"/playlists/{pid}/items", {"fields": "items(track(uri),item(uri)),next", "limit": 100}
+    try:
+        while url and len(uris) < 10000:
+            page = api("GET", url, token, query=query) or {}
+            query = None
+            for it in page.get("items") or []:
+                tr = (it or {}).get("track") or (it or {}).get("item") or {}
+                if tr.get("uri"):
+                    uris.append(tr["uri"])
+            url = page.get("next")
+    except ApiError:
+        return None
+    cache[playlist_id] = {"snapshot": snap, "uris": uris}
+    try:
+        with open(PLAYLIST_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, separators=(",", ":"))
+    except Exception:
+        pass
+    return set(uris)
+
+
+def _track_source(token, st):
+    """'smart' if Smart Shuffle added the current song, 'playlist' if it is from the playlist,
+    None when unknown or not applicable. Spotify has no per-song flag, so with Smart Shuffle on
+    a song that isn't in the playing playlist must be a recommendation."""
+    if not st or not st.get("smart_shuffle"):
+        return None
+    ctx = st.get("context") or {}
+    uri = (st.get("item") or {}).get("uri")
+    if ctx.get("type") != "playlist" or not uri:
+        return None
+    playlist_id = ctx.get("uri", "").split(":")[-1]
+    members = _playlist_uris(token, playlist_id)
+    if members is None:
+        return None
+    return "playlist" if uri in members else "smart"
+
+
+def cmd_source(token):
+    st = api("GET", "/me/player", token)
+    if not st or not st.get("item"):
+        return {"success": True, "source": None, "title": ""}
+    return {"success": True, "source": _track_source(token, st), "title": st["item"].get("name", "")}
+
+
 def _player_state(token, art_cache):
     st = api("GET", "/me/player", token)  # None (204) when nothing is active anywhere
     if not st or not st.get("item"):
         art_cache.clear()
         return {"type": "state", "active": False}
     item = st["item"]
+    # Smart Shuffle source: worked out once per song (and when shuffle mode changes)
+    src_key = (item.get("uri"), st.get("smart_shuffle"), (st.get("context") or {}).get("uri"))
+    if art_cache.get("src_key") != src_key:
+        art_cache["src_key"] = src_key
+        art_cache["source"] = _track_source(token, st)
     device = st.get("device") or {}
     images = (item.get("album") or {}).get("images") or []
     # Smallest image that is still at least 64px (the bar shows art at 44-52px)
@@ -396,6 +472,7 @@ def _player_state(token, art_cache):
         "duration_sec": (item.get("duration_ms") or 0) / 1000.0,
         "device_name": device.get("name", ""),
         "device_type": device.get("type", ""),
+        "source": art_cache.get("source"),
     }
     if art_changed:
         # Cover bytes cross the pipe only when the album art actually changes
@@ -506,6 +583,8 @@ def main():
             title = args[1] if len(args) > 1 else ""
             artist = args[2] if len(args) > 2 else ""
             out(cmd_list(token, title, artist))
+        elif cmd == "source":
+            out(cmd_source(token))
         elif cmd == "add" and len(args) >= 3:
             out(cmd_add(token, args[1], args[2]))
         else:
