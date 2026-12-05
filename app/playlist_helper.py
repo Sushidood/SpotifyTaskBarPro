@@ -1,0 +1,339 @@
+"""
+Spotify Playlist Helper Script
+Spawned on-demand by Spotify Mini Bar (same pattern as shazam_helper.py) so the
+Spotify Web API code, HTTP connections and JSON payloads never stay resident in
+the bar's own process. Uses only the Python standard library.
+
+Commands (each prints exactly one JSON line to stdout, then exits):
+  login                         One-time browser sign-in (OAuth PKCE, no client secret)
+  list  <title> <artist>        Current track + playlists the user can add to
+  add   <playlist_id> <uri>     Adds the track URI to the playlist
+
+The Client ID is read from config.json ("spotify_client_id").
+Tokens are stored next to this script in spotify_token.json.
+"""
+
+import sys
+import os
+import json
+import time
+import base64
+import hashlib
+import secrets
+import threading
+import urllib.request
+import urllib.parse
+import urllib.error
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(APP_DIR, "config.json")
+TOKEN_FILE = os.path.join(APP_DIR, "spotify_token.json")
+
+REDIRECT_HOST = "127.0.0.1"
+REDIRECT_PORT = 8888
+REDIRECT_URI = f"http://{REDIRECT_HOST}:{REDIRECT_PORT}/callback"
+SCOPES = " ".join([
+    "user-read-currently-playing",
+    "user-read-playback-state",
+    "playlist-read-private",
+    "playlist-read-collaborative",
+    "playlist-modify-public",
+    "playlist-modify-private",
+])
+AUTH_URL = "https://accounts.spotify.com/authorize"
+TOKEN_URL = "https://accounts.spotify.com/api/token"
+API = "https://api.spotify.com/v1"
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def out(obj):
+    data = json.dumps(obj, ensure_ascii=False)
+    try:
+        sys.stdout.buffer.write((data + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
+    except Exception:
+        print(data)
+
+
+def get_client_id():
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            return (json.load(f).get("spotify_client_id") or "").strip()
+    except Exception:
+        return ""
+
+
+def load_token():
+    try:
+        with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def save_token(tok):
+    with open(TOKEN_FILE, "w", encoding="utf-8") as f:
+        json.dump(tok, f, indent=2)
+
+
+def _post_form(url, fields):
+    body = urllib.parse.urlencode(fields).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode("utf-8"))
+            msg = detail.get("error_description") or detail.get("error") or str(e)
+        except Exception:
+            msg = str(e)
+        raise ApiError(e.code, msg)
+
+
+def _store_token_response(data, old_refresh=None):
+    tok = {
+        "access_token": data["access_token"],
+        "refresh_token": data.get("refresh_token") or old_refresh,
+        "expires_at": time.time() + int(data.get("expires_in", 3600)) - 60,
+    }
+    save_token(tok)
+    return tok
+
+
+def get_access_token(client_id):
+    tok = load_token()
+    if not tok or not tok.get("refresh_token"):
+        return None
+    if time.time() < tok.get("expires_at", 0):
+        return tok["access_token"]
+    try:
+        data = _post_form(TOKEN_URL, {
+            "grant_type": "refresh_token",
+            "refresh_token": tok["refresh_token"],
+            "client_id": client_id,
+        })
+    except ApiError as e:
+        if e.status in (400, 401):
+            return None  # Refresh token revoked/expired: needs a new sign-in
+        raise
+    return _store_token_response(data, tok["refresh_token"])["access_token"]
+
+
+def api(method, path, token, body=None, query=None):
+    url = path if path.startswith("http") else API + path
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Authorization": f"Bearer {token}"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read()
+            return json.loads(raw.decode("utf-8")) if raw else None
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode("utf-8"))
+            msg = (detail.get("error") or {}).get("message") or str(e)
+        except Exception:
+            msg = str(e)
+        raise ApiError(e.code, msg)
+
+
+# ------------------------------------------------------------------ login
+
+def cmd_login(client_id):
+    import webbrowser
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    verifier = secrets.token_urlsafe(64)[:96]
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+    state = secrets.token_urlsafe(16)
+    result = {}
+    done = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/callback":
+                self.send_response(404)
+                self.end_headers()
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            if qs.get("state", [""])[0] != state:
+                result["error"] = "State mismatch"
+            elif "error" in qs:
+                result["error"] = qs["error"][0]
+            else:
+                result["code"] = qs.get("code", [""])[0]
+            ok = "code" in result
+            page = ("<h2>Spotify Mini Bar is connected. You can close this tab.</h2>" if ok
+                    else "<h2>Sign-in was cancelled or failed. You can close this tab.</h2>")
+            body = f"<html><body style='background:#121212;color:#fff;font-family:Segoe UI;padding:40px'>{page}</body></html>".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            done.set()
+
+        def log_message(self, *args):
+            pass
+
+    try:
+        server = HTTPServer((REDIRECT_HOST, REDIRECT_PORT), Handler)
+    except OSError:
+        return {"success": False, "message": f"Port {REDIRECT_PORT} is busy"}
+
+    server.timeout = 1
+    params = {
+        "client_id": client_id,
+        "response_type": "code",
+        "redirect_uri": REDIRECT_URI,
+        "code_challenge_method": "S256",
+        "code_challenge": challenge,
+        "scope": SCOPES,
+        "state": state,
+    }
+    webbrowser.open(AUTH_URL + "?" + urllib.parse.urlencode(params))
+
+    deadline = time.time() + 180
+    try:
+        while not done.is_set() and time.time() < deadline:
+            server.handle_request()
+    finally:
+        server.server_close()
+
+    if "code" not in result:
+        return {"success": False, "message": result.get("error", "Sign-in timed out")}
+
+    data = _post_form(TOKEN_URL, {
+        "grant_type": "authorization_code",
+        "code": result["code"],
+        "redirect_uri": REDIRECT_URI,
+        "client_id": client_id,
+        "code_verifier": verifier,
+    })
+    _store_token_response(data)
+    return {"success": True, "message": "Signed in to Spotify"}
+
+
+# ------------------------------------------------------------------ list
+
+def _current_track(token, title, artist):
+    # 1. Exact: ask Spotify what is playing right now
+    try:
+        cur = api("GET", "/me/player/currently-playing", token)
+        item = (cur or {}).get("item") or {}
+        if item.get("uri", "").startswith("spotify:track:"):
+            return {
+                "uri": item["uri"],
+                "name": item.get("name", ""),
+                "artist": ", ".join(a.get("name", "") for a in item.get("artists", [])),
+            }
+    except ApiError:
+        pass
+    # 2. Fallback: search using the title/artist the bar already shows
+    if title:
+        q = f"track:{title}" + (f" artist:{artist.split(',')[0].strip()}" if artist else "")
+        try:
+            res = api("GET", "/search", token, query={"q": q, "type": "track", "limit": 1})
+            items = ((res or {}).get("tracks") or {}).get("items") or []
+            if items:
+                it = items[0]
+                return {
+                    "uri": it["uri"],
+                    "name": it.get("name", ""),
+                    "artist": ", ".join(a.get("name", "") for a in it.get("artists", [])),
+                }
+        except ApiError:
+            pass
+    return None
+
+
+def cmd_list(token, title, artist):
+    track = _current_track(token, title, artist)
+    if not track:
+        return {"success": False, "message": "Couldn't identify the current song"}
+
+    me = api("GET", "/me", token) or {}
+    my_id = me.get("id")
+    playlists = []
+    url = "/me/playlists"
+    query = {"limit": 50}
+    while url and len(playlists) < 500:
+        page = api("GET", url, token, query=query) or {}
+        for p in page.get("items") or []:
+            if not p:
+                continue
+            owner = (p.get("owner") or {}).get("id")
+            if owner == my_id or p.get("collaborative"):
+                playlists.append({"id": p["id"], "name": p.get("name") or "Untitled"})
+        url = page.get("next")
+        query = None
+    return {"success": True, "track": track, "playlists": playlists}
+
+
+# ------------------------------------------------------------------ add
+
+def cmd_add(token, playlist_id, uri):
+    pid = urllib.parse.quote(playlist_id, safe="")
+    body = {"uris": [uri]}
+    try:
+        api("POST", f"/playlists/{pid}/items", token, body=body)
+    except ApiError as e:
+        if e.status != 404:
+            raise
+        # Older route, in case /items is not available for this app
+        api("POST", f"/playlists/{pid}/tracks", token, body=body)
+    return {"success": True, "message": "Added to playlist"}
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else ""
+    client_id = get_client_id()
+    if not client_id:
+        out({"success": False, "need_client_id": True, "message": "Add spotify_client_id to config.json"})
+        return
+    try:
+        if cmd == "login":
+            out(cmd_login(client_id))
+            return
+
+        token = get_access_token(client_id)
+        if not token:
+            out({"success": False, "need_login": True, "message": "Spotify sign-in needed"})
+            return
+
+        if cmd == "list":
+            title = args[1] if len(args) > 1 else ""
+            artist = args[2] if len(args) > 2 else ""
+            out(cmd_list(token, title, artist))
+        elif cmd == "add" and len(args) >= 3:
+            out(cmd_add(token, args[1], args[2]))
+        else:
+            out({"success": False, "message": "Unknown command"})
+    except ApiError as e:
+        if e.status == 401:
+            out({"success": False, "need_login": True, "message": "Spotify sign-in expired"})
+        elif e.status == 403:
+            out({"success": False, "message": "Spotify refused (Premium/app access?)"})
+        elif e.status == 429:
+            out({"success": False, "message": "Spotify rate limit, try again soon"})
+        else:
+            out({"success": False, "message": f"Spotify error {e.status}: {e.message}"[:60]})
+    except Exception as e:
+        out({"success": False, "message": str(e)[:60]})
+
+
+if __name__ == "__main__":
+    main()
