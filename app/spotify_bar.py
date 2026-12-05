@@ -1236,7 +1236,14 @@ class MusicMenuOverlay(QWidget):
             self.preview_cover.set_pixmap(pixmap)
 
         track_key = f"{title} - {artist}"
-        if track_key != self.current_track_key and title != "No Track Playing":
+        # Don't look up lyrics for the "Waiting for Spotify..." placeholder
+        is_placeholder = title in ("No Track Playing", "Waiting for Spotify...")
+        if is_placeholder and track_key != self.current_track_key:
+            self.current_track_key = track_key
+            self.synced_lines.clear()
+            self.preview_cover.set_pixmap(None)
+            self._display_status("Play something on Spotify to see lyrics.")
+        if track_key != self.current_track_key and not is_placeholder:
             self.current_track_key = track_key
             self.synced_lines.clear()
             self._display_status("🔍 Searching Spotify lyrics...")
