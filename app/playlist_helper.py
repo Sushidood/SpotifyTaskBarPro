@@ -37,6 +37,7 @@ REDIRECT_URI = f"http://{REDIRECT_HOST}:{REDIRECT_PORT}/callback"
 SCOPES = " ".join([
     "user-read-currently-playing",
     "user-read-playback-state",
+    "user-modify-playback-state",  # Phone mode play/pause/next/previous/seek
     "playlist-read-private",
     "playlist-read-collaborative",
     "playlist-modify-public",
@@ -101,11 +102,12 @@ def _post_form(url, fields):
         raise ApiError(e.code, msg)
 
 
-def _store_token_response(data, old_refresh=None):
+def _store_token_response(data, old_refresh=None, old_scope=None):
     tok = {
         "access_token": data["access_token"],
         "refresh_token": data.get("refresh_token") or old_refresh,
         "expires_at": time.time() + int(data.get("expires_in", 3600)) - 60,
+        "scope": data.get("scope") or (old_scope or ""),
     }
     save_token(tok)
     return tok
@@ -114,6 +116,11 @@ def _store_token_response(data, old_refresh=None):
 def get_access_token(client_id):
     tok = load_token()
     if not tok or not tok.get("refresh_token"):
+        return None
+    # A sign-in from an older version may lack permissions added since (e.g. playback control):
+    # Spotify answers those calls with 401 "Permissions missing", so ask for a fresh sign-in once.
+    granted = set((tok.get("scope") or "").split())
+    if not set(SCOPES.split()) <= granted:
         return None
     if time.time() < tok.get("expires_at", 0):
         return tok["access_token"]
@@ -127,7 +134,7 @@ def get_access_token(client_id):
         if e.status in (400, 401):
             return None  # Refresh token revoked/expired: needs a new sign-in
         raise
-    return _store_token_response(data, tok["refresh_token"])["access_token"]
+    return _store_token_response(data, tok["refresh_token"], tok.get("scope"))["access_token"]
 
 
 _API_HOST = "api.spotify.com"
