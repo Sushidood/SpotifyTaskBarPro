@@ -217,6 +217,76 @@ class PlaylistWorker(QThread):
         self.result_ready.emit(self.command, data or {'success': False, 'message': 'No response from helper'})
 
 
+class MobileModeWorker(QThread):
+    """
+    Phone mode: keeps one playlist_helper.py "watch" subprocess alive while the toggle is on.
+    The helper polls the Spotify account (any device, e.g. a phone) and streams JSON lines back;
+    control commands are written to its stdin. When phone mode is off, nothing runs.
+    """
+    state_received = pyqtSignal(dict)
+
+    def __init__(self):
+        super().__init__()
+        self.proc = None
+        self._lock = threading.Lock()
+
+    def run(self):
+        try:
+            helper_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "playlist_helper.py")
+            startupinfo = None
+            if sys.platform == 'win32':
+                startupinfo = subprocess.STARTUPINFO()
+                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startupinfo.wShowWindow = 0
+            env = os.environ.copy()
+            env['PYTHONIOENCODING'] = 'utf-8'
+            with self._lock:
+                self.proc = subprocess.Popen(
+                    [sys.executable, helper_path, "watch"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    startupinfo=startupinfo,
+                    env=env
+                )
+            for raw in self.proc.stdout:
+                line = raw.decode('utf-8', errors='replace').strip()
+                if line.startswith('{') and line.endswith('}'):
+                    try:
+                        self.state_received.emit(json.loads(line))
+                    except Exception:
+                        pass
+        except Exception as e:
+            self.state_received.emit({"type": "error", "message": str(e)[:40]})
+        finally:
+            self.state_received.emit({"type": "stopped"})
+
+    def send(self, cmd, arg=None):
+        with self._lock:
+            proc = self.proc
+        if proc and proc.poll() is None and proc.stdin:
+            try:
+                line = cmd if arg is None else f"{cmd} {arg}"
+                proc.stdin.write((line + "\n").encode('utf-8'))
+                proc.stdin.flush()
+            except Exception:
+                pass
+
+    def stop(self):
+        with self._lock:
+            proc = self.proc
+        if proc and proc.poll() is None:
+            try:
+                proc.stdin.close()  # Helper sees EOF and exits on its own
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self.wait(2000)
+
+
 PLAYLIST_MENU_STYLE = """
     QMenu {
         background-color: rgba(18, 18, 22, 250);
@@ -254,7 +324,8 @@ def load_config():
         "is_transparent": False,
         "opacity_normal": 0.96,
         "opacity_transparent": 0.35,
-        "spotify_client_id": ""
+        "spotify_client_id": "",
+        "mobile_mode": False
     }
     if os.path.exists(CONFIG_FILE):
         try:
@@ -1018,6 +1089,14 @@ class MusicMenuOverlay(QWidget):
         header_layout.addWidget(self.title_lbl)
         header_layout.addStretch()
 
+        # Small, low-key Phone mode switch (bar follows Spotify playing on any device)
+        self.btn_mobile = QPushButton(self)
+        self.btn_mobile.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mobile.setToolTip("Phone mode: when nothing plays on this PC, show and control\nSpotify playing on your phone or other devices")
+        self.btn_mobile.clicked.connect(lambda: self.parent_bar.toggle_mobile_mode())
+        header_layout.addWidget(self.btn_mobile)
+        self.set_mobile_label(getattr(self.parent_bar, 'mobile_mode', False))
+
         self.btn_close = HoverIconButton(icon_type="close", size=20, parent=self)
         self.btn_close.clicked.connect(self.hide_animated)
         header_layout.addWidget(self.btn_close)
@@ -1110,6 +1189,25 @@ class MusicMenuOverlay(QWidget):
 
     def switch_tab(self, tab="lyrics"):
         pass
+
+    def set_mobile_label(self, on):
+        self.btn_mobile.setText("Phone mode: On" if on else "Phone mode: Off")
+        color = "#1DB954" if on else "#8E8E93"
+        self.btn_mobile.setStyleSheet(f"""
+            QPushButton {{
+                color: {color};
+                background: transparent;
+                border: 1px solid rgba(255, 255, 255, 22);
+                border-radius: 9px;
+                padding: 2px 9px;
+                font-size: 10px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                color: #FFFFFF;
+                background: rgba(255, 255, 255, 18);
+            }}
+        """)
 
     def update_track_info(self, title, artist, pixmap=None):
         if not title:
@@ -1334,6 +1432,15 @@ class SpotifyBarWindow(QWidget):
         self.opacity_normal = float(self.cfg.get("opacity_normal", 0.96))
         self.opacity_transparent = float(self.cfg.get("opacity_transparent", 0.35))
 
+        # Phone mode (follow Spotify on other devices via the Web API helper)
+        self.mobile_mode = bool(self.cfg.get("mobile_mode", False))
+        self.mobile_worker = None
+        self._remote_state = None
+        self._remote_received_at = 0.0
+        self._remote_art_b64 = None
+        self._remote_art_bytes = None
+        self._remote_controls = False
+
         # Window properties
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint |
@@ -1454,6 +1561,9 @@ class SpotifyBarWindow(QWidget):
         self.hotkey_worker.hotkey_pressed.connect(self.toggle_visibility)
         self.hotkey_worker.start()
 
+        if self.mobile_mode and (self.cfg.get("spotify_client_id") or "").strip():
+            self._start_mobile_worker()
+
         # Seek tracking state
         self.track_pos = 0.0
         self.track_dur = 0.0
@@ -1500,7 +1610,7 @@ class SpotifyBarWindow(QWidget):
 
         self.btn_c_prev = HoverIconButton(icon_type="prev", size=22, parent=self)
         self.btn_c_prev.setToolTip("Previous Track")
-        self.btn_c_prev.clicked.connect(lambda: self.spotify_worker.send_command("prev"))
+        self.btn_c_prev.clicked.connect(lambda: self._media_command("prev"))
 
         self.btn_c_play = HoverIconButton(icon_type="play", size=26, parent=self)
         self.btn_c_play.setToolTip("Play / Pause")
@@ -1508,7 +1618,7 @@ class SpotifyBarWindow(QWidget):
 
         self.btn_c_next = HoverIconButton(icon_type="next", size=22, parent=self)
         self.btn_c_next.setToolTip("Next Track")
-        self.btn_c_next.clicked.connect(lambda: self.spotify_worker.send_command("next"))
+        self.btn_c_next.clicked.connect(lambda: self._media_command("next"))
 
         compact_layout.addWidget(self.btn_c_toggle)
         compact_layout.addWidget(self.btn_c_prev)
@@ -1558,7 +1668,7 @@ class SpotifyBarWindow(QWidget):
 
         self.btn_prev = HoverIconButton(icon_type="prev", size=24, parent=self)
         self.btn_prev.setToolTip("Previous Track")
-        self.btn_prev.clicked.connect(lambda: self.spotify_worker.send_command("prev"))
+        self.btn_prev.clicked.connect(lambda: self._media_command("prev"))
 
         self.btn_play = HoverIconButton(icon_type="play", size=30, parent=self)
         self.btn_play.setToolTip("Play / Pause")
@@ -1566,7 +1676,7 @@ class SpotifyBarWindow(QWidget):
 
         self.btn_next = HoverIconButton(icon_type="next", size=24, parent=self)
         self.btn_next.setToolTip("Next Track")
-        self.btn_next.clicked.connect(lambda: self.spotify_worker.send_command("next"))
+        self.btn_next.clicked.connect(lambda: self._media_command("next"))
 
         ctrl_layout.addWidget(self.btn_prev)
         ctrl_layout.addWidget(self.btn_play)
@@ -2140,7 +2250,7 @@ class SpotifyBarWindow(QWidget):
         target_sec = ratio * self.track_dur
         self.track_pos = target_sec
         self.update()
-        self.spotify_worker.send_command("seek", target_sec)
+        self._media_command("seek", target_sec)
 
     def _on_play_pause_clicked(self):
         if getattr(self, 'is_playing_internal', False) and getattr(self, 'internal_player', None):
@@ -2161,7 +2271,7 @@ class SpotifyBarWindow(QWidget):
         curr = self.btn_play.icon_type
         self.btn_play.icon_type = "play" if curr == "pause" else "pause"
         self.btn_play.update()
-        self.spotify_worker.send_command("toggle_play")
+        self._media_command("toggle_play")
 
     def wheelEvent(self, event):
         # Mouse wheel over bar controls volume: Up = +5%, Down = -5%
@@ -2369,7 +2479,9 @@ class SpotifyBarWindow(QWidget):
 
         if command == "login":
             if result.get("success"):
-                self._show_status_toast("Signed in to Spotify", "Click the playlist button again", 4000)
+                self._show_status_toast("Signed in to Spotify", "Playlists and phone mode are ready", 4000)
+                if self.mobile_mode and not self._mobile_running():
+                    self._start_mobile_worker()
             else:
                 self._show_status_toast("Spotify sign-in failed", result.get("message", ""), 5000)
         elif command == "list":
@@ -2426,6 +2538,100 @@ class SpotifyBarWindow(QWidget):
         self._show_status_toast("Adding...", playlist.get("name", ""), 25000)
         self._run_playlist_helper("add", [playlist["id"], track["uri"]])
 
+    # ---------------------------------------------------------- Phone mode
+
+    def _mobile_running(self):
+        return self.mobile_worker is not None and self.mobile_worker.isRunning()
+
+    def toggle_mobile_mode(self):
+        if not self.mobile_mode and not (self.cfg.get("spotify_client_id") or "").strip():
+            if not self._prompt_client_id():
+                return
+        self.mobile_mode = not self.mobile_mode
+        self.cfg["mobile_mode"] = self.mobile_mode
+        save_config(self.cfg)
+        self.menu_overlay.set_mobile_label(self.mobile_mode)
+        if self.mobile_mode:
+            self._start_mobile_worker()
+            self._show_status_toast("Phone mode on", "Following Spotify on any device", 2500)
+        else:
+            self._stop_mobile_worker()
+            self._show_status_toast("Phone mode off", "Showing this PC only", 2500)
+
+    def _start_mobile_worker(self):
+        if self._mobile_running():
+            return
+        self.mobile_worker = MobileModeWorker()
+        self.mobile_worker.state_received.connect(self._on_mobile_state)
+        self.mobile_worker.start()
+
+    def _stop_mobile_worker(self):
+        if self.mobile_worker:
+            try:
+                self.mobile_worker.state_received.disconnect(self._on_mobile_state)
+            except Exception:
+                pass
+            self.mobile_worker.stop()
+            self.mobile_worker = None
+        self._remote_state = None
+        self._remote_controls = False
+        self._remote_art_b64 = None
+        self._remote_art_bytes = None
+        QTimer.singleShot(300, self._optimize_memory)
+
+    def _on_mobile_state(self, msg):
+        mtype = msg.get("type")
+        if mtype == "state":
+            self._remote_state = msg if msg.get("active") else None
+            self._remote_received_at = time.time()
+            b64 = msg.get("art_b64")
+            if b64 != self._remote_art_b64:
+                self._remote_art_b64 = b64
+                try:
+                    import base64
+                    self._remote_art_bytes = base64.b64decode(b64) if b64 else None
+                except Exception:
+                    self._remote_art_bytes = None
+        elif mtype == "error":
+            if msg.get("need_login") and self.mobile_mode:
+                self._start_spotify_login()
+        elif mtype == "stopped":
+            self._remote_state = None
+            self._remote_controls = False
+
+    def _apply_remote_state(self, data):
+        """In phone mode, swap in the account's playback when this PC's Spotify isn't playing."""
+        rs = self._remote_state
+        pc_playing = data.get("is_active") and data.get("is_playing")
+        if not self.mobile_mode or not rs or pc_playing or getattr(self, 'is_playing_internal', False):
+            self._remote_controls = False
+            return data
+        pos = rs.get("position_sec", 0.0)
+        if rs.get("is_playing"):
+            pos += time.time() - self._remote_received_at
+        dur = rs.get("duration_sec", 0.0)
+        self._remote_controls = True
+        return {
+            "is_active": True,
+            "title": rs.get("title") or "Unknown Track",
+            "artist": rs.get("artist") or "Unknown Artist",
+            "album": rs.get("album", ""),
+            "is_playing": rs.get("is_playing", False),
+            "can_play_pause": True,
+            "can_next": True,
+            "can_prev": True,
+            "position_sec": min(pos, dur) if dur > 0 else pos,
+            "duration_sec": dur,
+            "thumbnail_bytes": self._remote_art_bytes,
+        }
+
+    def _media_command(self, cmd, arg=None):
+        """Routes media buttons to the phone (Web API) or to this PC (Windows media controls)."""
+        if self._remote_controls and self._mobile_running():
+            self.mobile_worker.send(cmd, arg)
+        else:
+            self.spotify_worker.send_command(cmd, arg)
+
     def _ensure_topmost(self):
         # Keeps bar and open menu floating over fullscreen games and apps
         if self.isVisible():
@@ -2445,6 +2651,7 @@ class SpotifyBarWindow(QWidget):
                 pass
 
     def _on_spotify_update(self, data):
+        data = self._apply_remote_state(data)
         self.track_pos = data.get("position_sec", 0.0)
         self.track_dur = data.get("duration_sec", 0.0)
 
@@ -2602,6 +2809,8 @@ class SpotifyBarWindow(QWidget):
             pass
 
     def _on_quit(self):
+        if self.mobile_worker:
+            self.mobile_worker.stop()
         self.hotkey_worker.stop()
         self.spotify_worker.stop()
         if self.menu_overlay:

@@ -8,6 +8,10 @@ Commands (each prints exactly one JSON line to stdout, then exits):
   login                         One-time browser sign-in (OAuth PKCE, no client secret)
   list  <title> <artist>        Current track + playlists the user can add to
   add   <playlist_id> <uri>     Adds the track URI to the playlist
+  watch                         Phone mode: long-running while the toggle is on. Prints
+                                playback state of the account (any device) every few
+                                seconds and reads control commands from stdin
+                                (toggle_play / next / prev / seek <sec>).
 
 The Client ID is read from config.json ("spotify_client_id").
 Tokens are stored next to this script in spotify_token.json.
@@ -297,6 +301,114 @@ def cmd_add(token, playlist_id, uri):
     return {"success": True, "message": "Added to playlist"}
 
 
+# ------------------------------------------------------------------ watch (phone mode)
+
+def _fetch_art(url):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "SpotifyMiniBar/1.0"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            return base64.b64encode(resp.read()).decode("ascii")
+    except Exception:
+        return None
+
+
+def _player_state(token, art_cache):
+    st = api("GET", "/me/player", token)  # None (204) when nothing is active anywhere
+    if not st or not st.get("item"):
+        return {"type": "state", "active": False}
+    item = st["item"]
+    device = st.get("device") or {}
+    images = (item.get("album") or {}).get("images") or []
+    # Smallest image that is still at least 64px (the bar shows art at 44-52px)
+    img = None
+    for im in sorted(images, key=lambda i: i.get("width") or 0):
+        if (im.get("width") or 0) >= 64:
+            img = im
+            break
+    if not img and images:
+        img = images[0]
+    art = None
+    if img:
+        if art_cache.get("url") != img["url"]:
+            art_cache["url"] = img["url"]
+            art_cache["b64"] = _fetch_art(img["url"])
+        art = art_cache.get("b64")
+    return {
+        "type": "state",
+        "active": True,
+        "is_playing": bool(st.get("is_playing")),
+        "title": item.get("name", ""),
+        "artist": ", ".join(a.get("name", "") for a in item.get("artists", [])),
+        "album": (item.get("album") or {}).get("name", ""),
+        "position_sec": (st.get("progress_ms") or 0) / 1000.0,
+        "duration_sec": (item.get("duration_ms") or 0) / 1000.0,
+        "device_name": device.get("name", ""),
+        "device_type": device.get("type", ""),
+        "art_b64": art,
+    }
+
+
+def _send_control(token, cmd, arg, last_playing):
+    if cmd == "toggle_play":
+        api("PUT", "/me/player/pause" if last_playing else "/me/player/play", token)
+    elif cmd == "next":
+        api("POST", "/me/player/next", token)
+    elif cmd == "prev":
+        api("POST", "/me/player/previous", token)
+    elif cmd == "seek" and arg is not None:
+        api("PUT", "/me/player/seek", token, query={"position_ms": int(float(arg) * 1000)})
+
+
+def cmd_watch(client_id, interval=3.0):
+    import queue as _queue
+    cmds = _queue.Queue()
+
+    def stdin_reader():
+        # Parent closes stdin (or dies) -> EOF -> stop watching
+        for line in sys.stdin:
+            parts = line.strip().split()
+            if parts:
+                cmds.put((parts[0], parts[1] if len(parts) > 1 else None))
+        cmds.put(("quit", None))
+
+    threading.Thread(target=stdin_reader, daemon=True).start()
+    art_cache = {}
+    last_playing = False
+    next_poll = 0.0
+    while True:
+        timeout = max(0.0, next_poll - time.time())
+        try:
+            cmd, arg = cmds.get(timeout=timeout)
+        except _queue.Empty:
+            cmd, arg = None, None
+        if cmd == "quit":
+            return
+        try:
+            token = get_access_token(client_id)
+            if not token:
+                out({"type": "error", "need_login": True, "message": "Spotify sign-in needed"})
+                return
+            if cmd:
+                _send_control(token, cmd, arg, last_playing)
+                next_poll = time.time() + 0.4  # Refresh soon so the bar reflects the change
+                continue
+            state = _player_state(token, art_cache)
+            last_playing = state.get("is_playing", False)
+            out(state)
+            next_poll = time.time() + interval
+        except ApiError as e:
+            if e.status == 401:
+                out({"type": "error", "need_login": True, "message": "Spotify sign-in expired"})
+                return
+            if e.status == 429:
+                next_poll = time.time() + 15
+            else:
+                out({"type": "error", "message": f"Spotify error {e.status}"})
+                next_poll = time.time() + interval * 2
+        except Exception:
+            next_poll = time.time() + interval * 2
+
+
 def main():
     args = sys.argv[1:]
     cmd = args[0] if args else ""
@@ -307,6 +419,9 @@ def main():
     try:
         if cmd == "login":
             out(cmd_login(client_id))
+            return
+        if cmd == "watch":
+            cmd_watch(client_id)
             return
 
         token = get_access_token(client_id)
