@@ -1480,7 +1480,9 @@ class SpotifyBarWindow(QWidget):
         self.compact_controls_visible = True
         self.width_normal = 460
         self.width_compact_controls = 168
-        self.width_compact_solo = 58
+        # Arrow (16) + spacing (6) + album art (44) + margins (14). At 58 px the arrow sat on the
+        # pill's rounded edge and the art was cut off.
+        self.width_compact_solo = 80
         self.width_compact = self.width_compact_controls
         self.size_anim = QVariantAnimation(self)
         self.size_anim.setDuration(260)
@@ -1817,7 +1819,30 @@ class SpotifyBarWindow(QWidget):
             self.toggle_visibility()
 
     def _get_active_screen(self):
-        """Safely returns the primary screen or fallback screen geometry."""
+        """Returns the available geometry of the monitor the bar is on (nearest one if it's between
+        monitors), falling back to the primary screen. Previously this always used the primary
+        screen, so dragging or throwing the bar onto a second monitor snapped it back."""
+        try:
+            center = self.frameGeometry().center()
+            best, best_d = None, None
+            for s in QApplication.screens():
+                geom = s.geometry()
+                if not geom.isValid() or geom.width() <= 0:
+                    continue
+                if geom.contains(center):
+                    best = s
+                    break
+                dx = max(geom.left() - center.x(), 0, center.x() - geom.right())
+                dy = max(geom.top() - center.y(), 0, center.y() - geom.bottom())
+                d = dx * dx + dy * dy
+                if best_d is None or d < best_d:
+                    best, best_d = s, d
+            if best:
+                geom = best.availableGeometry()
+                if geom.isValid() and geom.width() > 0 and geom.height() > 0:
+                    return geom
+        except Exception:
+            pass
         screen = QApplication.primaryScreen()
         if screen:
             geom = screen.availableGeometry()
@@ -1836,8 +1861,12 @@ class SpotifyBarWindow(QWidget):
         saved_x = self.cfg.get("x", -1)
         saved_y = self.cfg.get("y", -1)
 
-        # Check if saved position is valid and within screen bounds
-        if saved_x >= screen.x() and saved_y >= screen.y() and saved_x < screen.x() + screen.width() - 50 and saved_y < screen.y() + screen.height() - 30:
+        # Check if saved position is within any monitor's bounds
+        on_screen = any(
+            s.availableGeometry().contains(QPoint(saved_x + 25, saved_y + 15))
+            for s in QApplication.screens()
+        )
+        if saved_x != -1 and on_screen:
             self.move(saved_x, saved_y)
         else:
             self._reset_position_to_default()
