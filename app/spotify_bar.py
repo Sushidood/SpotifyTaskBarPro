@@ -461,6 +461,7 @@ class SpotifyWorker(QThread):
         self.cached_thumbnail_bytes = None
         self._last_playing = False
         self.remote_playing = False  # Set by the bar while phone mode shows a playing phone
+        self.compact = False         # Set by the bar while it is in compact (Alt + N) mode
 
     def send_command(self, cmd, arg=None):
         self.cmd_queue.put((cmd, arg))
@@ -567,7 +568,8 @@ class SpotifyWorker(QThread):
 
             # 0.35 s while playing (smooth progress bar); 1 s when paused or Spotify is closed.
             # Sleep in short steps so button presses are still handled within ~0.1 s.
-            delay = 0.35 if (self._last_playing or self.remote_playing) else 1.0
+            # Compact mode hides the progress bar, so 1 s is plenty there too.
+            delay = 0.35 if ((self._last_playing or self.remote_playing) and not self.compact) else 1.0
             waited = 0.0
             while waited < delay and self._running and self.cmd_queue.empty():
                 await asyncio.sleep(0.1)
@@ -2062,6 +2064,7 @@ class SpotifyBarWindow(QWidget):
         self.update()
 
     def _on_size_anim_finished(self):
+        self.spotify_worker.compact = self.is_compact
         if not self.is_compact:
             self.setFixedWidth(self.width_normal)
             self.compact_container.hide()
