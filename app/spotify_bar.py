@@ -1927,10 +1927,11 @@ class SpotifyBarWindow(QWidget):
 
         menu.addSeparator()
         action_client = menu.addAction("Set Spotify Client ID...")
-        action_client.triggered.connect(self._prompt_client_id)
+        # Open after the tray menu has fully closed, not from inside it
+        action_client.triggered.connect(lambda: QTimer.singleShot(150, self._prompt_client_id))
 
         action_login = menu.addAction("Sign in to Spotify (Playlists)")
-        action_login.triggered.connect(self._start_spotify_login)
+        action_login.triggered.connect(lambda: QTimer.singleShot(150, self._start_spotify_login))
 
         menu.addSeparator()
         action_quit = menu.addAction("Quit")
@@ -2693,7 +2694,19 @@ class SpotifyBarWindow(QWidget):
             if edit:
                 # Select the old ID so pasting replaces it instead of appending to it
                 QTimer.singleShot(0, lambda: (edit.setFocus(), edit.selectAll()))
+            # Seen live: when opened from the tray menu, Windows sometimes hid the pop-up's window
+            # while it was still waiting for input, so nothing showed and the bar was blocked.
+            # While it is open, show it again if its window has been hidden.
+            hwnd = int(dlg.winId())
+            def keep_shown():
+                if dlg.isVisible() and not user32.IsWindowVisible(hwnd):
+                    user32.ShowWindow(hwnd, 5)  # SW_SHOW
+                    user32.SetForegroundWindow(hwnd)
+            watchdog = QTimer(dlg)
+            watchdog.timeout.connect(keep_shown)
+            watchdog.start(300)
             ok = dlg.exec() == 1
+            watchdog.stop()
             text = dlg.textValue()
         finally:
             self._topmost_timer.start()
