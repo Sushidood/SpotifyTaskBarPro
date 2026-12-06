@@ -252,6 +252,19 @@ class PlaylistWorker(QThread):
         self.command = command
         self.args = [str(a) for a in (args or [])]
         self.timeout = timeout
+        self.proc = None
+        self.cancelled = False
+
+    def cancel(self):
+        """Stops the helper (e.g. a sign-in still waiting in the browser) without reporting a result."""
+        self.cancelled = True
+        proc = self.proc
+        if proc and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        self.wait(2000)
 
     def run(self):
         data = None
@@ -264,14 +277,22 @@ class PlaylistWorker(QThread):
                 startupinfo.wShowWindow = 0
             env = os.environ.copy()
             env['PYTHONIOENCODING'] = 'utf-8'
-            proc = subprocess.run(
+            self.proc = subprocess.Popen(
                 [sys.executable, "-S", helper_path, self.command] + self.args,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 startupinfo=startupinfo,
-                env=env,
-                timeout=self.timeout
+                env=env
             )
-            text = proc.stdout.decode('utf-8', errors='replace').strip()
+            try:
+                stdout, _ = self.proc.communicate(timeout=self.timeout)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.communicate()
+                raise
+            if self.cancelled:
+                return
+            text = stdout.decode('utf-8', errors='replace').strip()
             for line in text.splitlines():
                 line = line.strip()
                 if line.startswith('{') and line.endswith('}'):
@@ -284,6 +305,8 @@ class PlaylistWorker(QThread):
             data = {'success': False, 'message': 'Spotify took too long'}
         except Exception as e:
             data = {'success': False, 'message': str(e)[:40]}
+        if self.cancelled:
+            return
         self.result_ready.emit(self.command, data or {'success': False, 'message': 'No response from helper'})
 
 
@@ -2666,20 +2689,45 @@ class SpotifyBarWindow(QWidget):
             dlg.show()
             dlg.raise_()
             dlg.activateWindow()
+            edit = dlg.findChild(QLineEdit)
+            if edit:
+                # Select the old ID so pasting replaces it instead of appending to it
+                QTimer.singleShot(0, lambda: (edit.setFocus(), edit.selectAll()))
             ok = dlg.exec() == 1
             text = dlg.textValue()
         finally:
             self._topmost_timer.start()
             dlg.deleteLater()
-        if ok and text.strip():
-            self.cfg["spotify_client_id"] = text.strip()
+        if not ok:
+            return False
+        new_id = "".join(text.split())
+        import re
+        if not re.fullmatch(r"[0-9a-fA-F]{32}", new_id):
+            self._show_status_toast("That isn't a Client ID", "It's 32 letters/numbers from the app's Settings", 6000)
+            return False
+        if new_id != current:
+            # The saved sign-in belongs to the old developer app: drop it and sign in with the new one
+            self.cfg["spotify_client_id"] = new_id
             save_config(self.cfg)
-            return True
-        return False
+            for name in ("spotify_token.json", "playlist_cache.json"):
+                try:
+                    os.remove(os.path.join(os.path.dirname(os.path.abspath(__file__)), name))
+                except OSError:
+                    pass
+            if self._mobile_running():
+                self._stop_mobile_worker()
+            if current:
+                # Switching apps (first-time setup signs in on its own when needed)
+                QTimer.singleShot(0, self._start_spotify_login)
+        return True
 
     def _start_spotify_login(self):
         if self._playlist_busy():
-            return
+            if self.playlist_worker.command != "login":
+                return
+            # A previous sign-in is still waiting in the browser (it holds the callback port for
+            # up to 3 minutes): cancel it and start over, e.g. after changing the Client ID.
+            self.playlist_worker.cancel()
         if not (self.cfg.get("spotify_client_id") or "").strip():
             if not self._prompt_client_id():
                 return
